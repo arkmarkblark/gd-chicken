@@ -1,7 +1,9 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-network="yes">
 <head>
 <meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<meta name="pulse-release" content="9-online">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
 <meta name="theme-color" content="#130b35">
 <meta name="description" content="A one-button rhythm platformer. Jump, fly and flip through eight worlds in eight forms. Build and share a course.">
@@ -797,6 +799,22 @@ kbd{padding:.26em .52em;border:1.5px solid #a392d7;border-bottom-width:3px;borde
  .switchCheat{padding:8px}
  .cheatHint{margin-top:14px}
 }
+
+
+/* The cloud and local account selectors sit above the existing sign-in tabs. */
+.where{display:flex;gap:5px;background:#170e35;border:1.5px solid #7656ad;padding:5px;border-radius:15px;margin:17px 0 0}
+.where .chip{flex:1;min-width:0;align-items:center;gap:7px;min-height:39px;color:#cfc0f9;border:1px solid transparent;box-shadow:none;background:transparent;font-size:1rem}
+.where .chip.selected{color:white;border-color:#b495ff;background:linear-gradient(160deg,#8351e2,#5e36a8);box-shadow:inset 0 2px #fff2}
+.where .chip.selected svg{color:var(--mint)}
+.where+.tabstrip{margin:12px 0}
+#panel .onlineHint{font:700 14px/1.35 Arial,sans-serif;text-align:left;color:#decfff;margin:12px 0}
+.cloudLine{background:#17143d;border:1px solid #6f5dae;padding:7px 8px 7px 13px;border-radius:12px;display:flex;align-items:center;gap:8px;font-size:14px;font-weight:800;color:#70ffdf;text-align:left}
+.cloudLine svg{width:19px;flex-shrink:0}
+.cloudLine .chip{margin-left:auto;min-height:31px;padding:6px 10px;font-size:13px}
+#arcade[data-wait]::after{content:attr(data-wait);display:grid;place-items:center;position:absolute;inset:0;z-index:30;background:#13092ed9;color:#85ffe2;font:900 21px/1.3 var(--display);cursor:progress;animation:cloudWait .28s ease-in both}
+@keyframes cloudWait{0%,50%{opacity:0}100%{opacity:1}}
+@media(max-width:420px){.where .chip{padding:5px 3px;font-size:14px}.cloudLine{padding:6px;font-size:13px}.cloudLine .chip{padding:5px}}
+@media(max-height:720px){#panel[data-view=profile] .field{margin:9px 0;gap:4px}#panel[data-view=profile] .field input{padding:8px 10px}#panel[data-view=profile] .note{font-size:.85rem;margin:10px 0}}
 
 </style>
 </head>
@@ -2970,12 +2988,100 @@ class Sequencer{
 const music=new Sequencer();
 
 ;
+// Online accounts use the browser's Web Crypto API. Only a wrapped signing key
+// and a proof leave this page. A player can optionally keep a seven-day session.
+function makePulseCloud(storage){
+  const endpoint='https://mlygnouqsoyqyvqvucvr.supabase.co/functions/v1/pulse-club', clientKey='sb_publishable_AknNI-1uxpRl6KOeWAYo8g_Z6zxvm1F';
+  const slot='ps.cloud.session.1';
+  let token='';
+  try{const t=storage.getItem(slot);if(/^[a-f0-9]{64}$/.test(t||''))token=t;}catch{}
+  function forget(){
+    try{if(storage.getItem(slot)===token)storage.removeItem(slot);}catch{}
+    token='';
+  }
+  const bytes=str=>new TextEncoder().encode(str);
+  const encode=v=>btoa(String.fromCharCode(...new Uint8Array(v)));
+  const decode=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+  async function wrappingKey(pin,salt){
+    const base=await crypto.subtle.importKey('raw',bytes(pin),'PBKDF2',false,['deriveKey']);
+    return crypto.subtle.deriveKey({name:'PBKDF2',hash:'SHA-256',iterations:600000,salt},base,
+      {name:'AES-GCM',length:256},false,['wrapKey','unwrapKey']);
+  }
+  async function send(payload,session){
+    const headers={'Content-Type':'application/json',apikey:clientKey};
+    if(session)headers['x-pulse-session']=session;
+    const controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),14000);
+    let r,data;
+    try{
+      r=await fetch(endpoint,{method:'POST',body:JSON.stringify(payload),headers,
+        credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',cache:'no-store',
+        keepalive:payload.op==='saveProgress'||payload.op==='logout',signal:controller.signal});
+      data=await r.json();
+    }catch{throw Error('Couldn’t reach Pulse Shift. Check your connection or play on this device.');}
+    finally{clearTimeout(timeout);}
+    if(!r.ok||data.error){
+      const e=Error(data.error||'Online play is unavailable. Try again in a moment.');
+      if(r.status===401&&session&&session===token){forget();e.expired=true;}
+      throw e;
+    }
+    return data;
+  }
+  async function identify(op,{user,display,pin,stay}){
+    if(!globalThis.crypto?.subtle)throw Error('Open the game in a recent browser to sign in.');
+    if(user==='ark')throw Error('Ark is local. Choose This device, then Sign in.');
+    const context='PulseShift:v1:'+user;
+    const curve={name:'ECDSA',namedCurve:'P-256'};
+    const sign=async (key,nonce)=>encode(await crypto.subtle.sign(
+      {name:'ECDSA',hash:'SHA-256'},key,bytes(context+':'+nonce)));
+    const cipher=iv=>({name:'AES-GCM',iv,additionalData:bytes(context)});
+    const open=(box,key)=>crypto.subtle.unwrapKey('pkcs8',decode(box.wrapped),key,
+      cipher(decode(box.iv)),curve,false,['sign']);
+    let data;
+    if(op==='signup'){
+      const pair=await crypto.subtle.generateKey(curve,true,['sign','verify']);
+      const salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12));
+      const key=await wrappingKey(pin,salt);
+      const box={v:1,salt:encode(salt),iv:encode(iv),
+        wrapped:encode(await crypto.subtle.wrapKey('pkcs8',pair.privateKey,key,cipher(iv)))};
+      const publicKey=encode(await crypto.subtle.exportKey('raw',pair.publicKey));
+      // Prove that this browser can open the stored key before the account is created.
+      const restored=await open(box,key);
+      data=await send({op,user,display,box,publicKey,signature:await sign(restored,'register')});
+    }else{
+      const {box,nonce}=await send({op:'challenge',user});
+      let secret;
+      try{
+        const key=await wrappingKey(pin,decode(box.salt));
+        secret=await open(box,key);
+      }catch{throw Error('Check your online username and passcode.');}
+      data=await send({op,user,nonce,signature:await sign(secret,nonce)});
+    }
+    if(data.me?.user!==user||!/^[a-f0-9]{64}$/.test(data.session))throw Error('Please sign in again.');
+    forget();token=data.session;delete data.session;
+    if(stay)try{storage.setItem(slot,token);}catch{data.temporary=true;}
+    return data;
+  }
+  async function request(op,info={}){
+    if(op==='signup'||op==='signin')return identify(op,info);
+    if(op==='logout'){
+      const session=token;forget();
+      if(session)await send({op},session);
+      return {me:null,links:[],games:[]};
+    }
+    if(!token&&op!=='state')throw Error('Sign in again to sync your game.');
+    return send({...info,op},token);
+  }
+  return {request,forget,active:()=>!!token};
+}
 
 
 
 
 function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgress,mergeProgress,persist,refreshUI,localStorage,toast,badge,markChoice,getState}){
-  const doc=document.documentElement,network=typeof offlineCopy==='undefined'&&doc?.dataset?.network==='yes';
+  const doc=document.documentElement,canConnect=typeof offlineCopy==='undefined'&&doc?.dataset?.network==='yes'&&location.origin==='https://arkmarkblark.github.io';
+  const cloud=canConnect?makePulseCloud(localStorage):null;
+  let network=canConnect;
   const original=typeof offlineCopy==='string'?offlineCopy:doc?.outerHTML||'';
   const embedded=$('bonus')?.getAttribute?.('content');
   const esc=s=>String(s??'').replace(/[&<>"']/g,a=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[a]));
@@ -3032,7 +3138,7 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
     if(!p||!validName(p.user)||!displayOk(p.display)||typeof p.id!=='string'||!/^[a-z0-9]{1,36}$/.test(p.id))throw Error('Invalid game code.');
     return {user:p.user,display:p.display,id:p.id,game:checkGame(p.game)};
   }
-  const localKey='ps.club.2',keepKey='ps.keep.1',mode=network?'Server':localStorage.ephemeral?'Temporary':'This browser';
+  const localKey='ps.club.2',keepKey='ps.keep.1',mode=()=>network?'Online':localStorage.ephemeral?'Temporary':'This device';
   const blank=()=>({users:[],links:[],games:[]});
   // A built-in local player. Only this verifier grants access. Display names,
   // uploaded profiles and the optional server never supply permissions.
@@ -3050,8 +3156,8 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
   }
   const isArk=()=>!network&&me?.sandbox===true;
   let me=null,links=[],published=[],library=[],drafts=[],guestShelf=[],draft,part=0,tool='s',history=[],view=[],people=[],activePost,originTab='all',fromEditor=false;
-  let primary='signup',mounting=false;
-  const who=()=>network?'online.'+(me?.user||'guest'):(me?.user||'guest');
+  let primary='signup';
+  const who=()=>me?(network?'online.':'')+me.user:'guest';
   const readShelf=()=>{drafts=read('ps.drafts.'+who(),[]).map(adaptPost);library=read('ps.imports.'+who(),[]).map(adaptPost);guestShelf=read('ps.contacts.'+who(),[]);};
   const writeShelf=()=>write('ps.drafts.'+who(),drafts);
   function localResult(user){
@@ -3127,55 +3233,131 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
     if(op!=='state')write(localKey,db);
     return localResult(user);
   }
-  let pendingSave=null,saving=null,lastSync='',syncTimer,changing=false;
+  // A local snapshot is written first. Save one batch at a time. If a write
+  // fails the newest snapshot stays queued for reconnect or the next sign-in.
+  let pendingSave=null,saving=null,syncTimer,lastSync='',changing=false;
+  let saveMessage='Cloud saved',busy=false;
+  const dirtyKey=user=>'ps.cloud.pending.1.'+user;
+  function status(message){
+    saveMessage=message;
+    const label=$('saveStatus');
+    if(label)label.textContent=message;
+  }
+  function markDirty(user,on){
+    try{if(on)localStorage.setItem(dirtyKey(user),'1');else localStorage.removeItem(dirtyKey(user));}catch{}
+  }
   function queueProfile(s,key){
     if(!network||changing||!me||key!=='pulseShift.1.online.'+me.user)return;
-    const payload=JSON.stringify({op:'saveProgress',owner:me.user,progress:s});
-    if(payload===lastSync)return;
-    pendingSave=payload;lastSync=payload;
-    clearTimeout(syncTimer);syncTimer=setTimeout(flushProfile,240);
+    const json=JSON.stringify(s);
+    if(json===lastSync)return;
+    pendingSave={owner:me.user,json};lastSync=json;markDirty(me.user,true);
+    status(cloud.active()?'Saving…':'Sign in again to sync');
+    clearTimeout(syncTimer);syncTimer=setTimeout(flushProfile,350);
   }
   async function flushProfile(){
-    if(saving)await saving;
-    if(!pendingSave)return;
-    const payload=pendingSave;pendingSave=null;
-    saving=fetch('/api/club',{method:'POST',headers:{'Content-Type':'application/json'},body:payload,keepalive:true})
-      .then(res=>{if(!res.ok)throw Error();})
-      .catch(()=>{lastSync='';toast('Server sync paused. Save a profile backup or sign in again.');})
-      .finally(()=>{saving=null;});
-    await saving;
+    if(saving)return saving;
+    if(!pendingSave||!network||!me)return true;
+    if(!cloud.active()){status('Sign in again to sync');return false;}
+    saving=(async()=>{
+      while(pendingSave&&pendingSave.owner===me?.user&&network){
+        const item=pendingSave;
+        try{
+          const reply=await cloud.request('saveProgress',{owner:item.owner,progress:JSON.parse(item.json)});
+          if(reply.saved!==true)throw Error('Save unavailable.');
+          if(item.owner!==me?.user||!network)return false;
+          if(pendingSave===item){
+            pendingSave=null;markDirty(item.owner,false);status('Cloud saved');
+          }
+          // A different device may have won new gems since this tab was opened.
+          let changed=false;
+          for(let i=0;i<save.best.length;i++){
+            const best=Math.max(save.best[i],reply.best[i]),practice=Math.max(save.practiceBest[i],reply.practiceBest[i]);
+            const gems=save.gems[i]|reply.gems[i];
+            if(best!==save.best[i]||practice!==save.practiceBest[i]||gems!==save.gems[i]){
+              save.best[i]=best;save.practiceBest[i]=practice;save.gems[i]=gems;changed=true;
+            }
+          }
+          if(changed){
+            lastSync=JSON.stringify(save);persist();
+            if(pendingSave)pendingSave={owner:item.owner,json:lastSync};
+            if(getState()==='home')refreshUI();
+          }
+        }catch(e){
+          status(e.expired?'Sign in again to sync':'Save pending · Retry');
+          if(getState()!=='playing')toast(e.expired?e.message:'Cloud save pending. Retry in Account.');
+          return false;
+        }
+      }
+      return true;
+    })();
+    try{return await saving;}finally{saving=null;}
   }
-  if(network){
+  if(canConnect){
     window.addEventListener('pagehide',flushProfile);
+    window.addEventListener('online',flushProfile);
     document.addEventListener('visibilitychange',()=>{if(document.hidden)flushProfile();});
   }
   function applyState(data,op){
     const previous=me?.user;
-    me=data.me;links=data.links||[];published=(data.games||[]).map(adaptPost);
+    me=data.me;links=data.links||[];
+    if(Array.isArray(data.games))published=data.games.map(adaptPost);
     if(previous!==me?.user){
-      changing=true;lastSync='';pendingSave=null;
+      changing=true;lastSync='';pendingSave=null;clearTimeout(syncTimer);
       try{
-        const fresh=op==='signup'&&!(pendingProfile&&getState()==='restore')?clone(save):null;
+        const fresh=!network&&op==='signup'&&!(pendingProfile&&getState()==='restore')?clone(save):null;
         const user=me?(network?'online.':'')+me.user:'';
         switchSave(user,isArk());
         if(fresh)Object.assign(save,mergeProgress(save,fresh));
-        if(network&&me&&data.progress)Object.assign(save,mergeProgress(save,data.progress));
+        if(network&&me){
+          const dirty=read(dirtyKey(me.user),0)===1;
+          if(data.progress){
+            Object.assign(save,mergeProgress(save,data.progress,!dirty));
+            if(!dirty)lastSync=JSON.stringify(loadProgress(data.progress));
+          }else if(op==='signup')Object.assign(save,loadProgress({}));
+          status('Cloud saved');
+        }
         readShelf();
       }finally{changing=false;}
       persist();refreshUI();
+    }else if(op==='sync'&&network&&me&&data.progress&&!pendingSave){
+      Object.assign(save,mergeProgress(save,data.progress));
+      lastSync=JSON.stringify(loadProgress(data.progress));persist();refreshUI();
     }
     $('myName').textContent=me?me.display:'Account';
     $('myName').parentElement?.classList.toggle('signed',!!me);
     homePicture();
   }
   async function rpc(op,a={}){
-    let data;
-    if(network){
-      if(op==='logout')await flushProfile();
-      const r=await fetch('/api/club',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op,...a})});
-      data=await r.json();if(!r.ok)throw Error(data.error||'Server unavailable.');
-    }else data=await local(op,a);
-    applyState(data,op);
+    if(busy)throw Error('Please wait a moment.');
+    const root=$('arcade');
+    busy=true;
+    root.dataset.wait=op==='signup'?'Creating account…':op==='signin'?'Signing in…':op==='logout'?'Signing out…':network?'Connecting…':'Loading…';
+    try{
+      if(!network){applyState(await local(op,a),op);return;}
+      if(op==='logout'){
+        const synced=await flushProfile();
+        let offline=false;
+        try{await cloud.request('logout');}catch{offline=true;cloud.forget();}
+        applyState({me:null,links:[],games:[]},op);
+        if(!synced||offline)toast('Signed out here. Reconnect and sign in on this device to sync.');
+        return;
+      }
+      if(op==='sync'&&!(await flushProfile()))throw Error('Sync paused. Check your connection or sign in again.');
+      if(me&&!cloud.active())throw Error('Sign out, then sign in again to sync.');
+      const data=await cloud.request(op==='sync'?'state':op,a);
+      if(data.temporary)toast('Storage full. This sign-in lasts until you close the game.');
+      applyState(data,op);
+    }catch(e){
+      if(e.expired&&me)status('Sign in again to sync');
+      throw e;
+    }finally{busy=false;delete root.dataset.wait;}
+  }
+  function chooseAccount(online){
+    if(!canConnect||me||busy||online===network)return;
+    network=online;published=[];links=[];readShelf();
+    if(!fromEditor){draft=null;activePost=null;}
+    primary=online?'signup':'signin';
+    profile();
   }
   const button=(a,label,cls='chip',i=0)=>`<button class="${cls}" data-act="${a}" data-id="${i}">${label}</button>`;
   const field=(label,k,value='',max=24,tip='',type='text')=>`<label class="field">${label}<input id="${k}" type="${type}" maxlength="${max}" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="${esc(tip)}" value="${esc(value)}"></label>`;
@@ -3185,23 +3367,30 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
   const navAccount=key=>tabs([['account','Profile'],['friends','Friends'],['mine','My games']],key);
   const transferButtons=()=>`<div class="transferRow">${button('backup',icon('download')+'Save profile') }${button('upload',icon('upload')+'Upload profile')}</div>`;
   const avatar=s=>s.avatar?`<img class="portrait" src="${s.avatar}" alt="Profile picture">`:badge(0,s.pet);
-  const stay=()=>network||localStorage.ephemeral?'':'<label class="stay"><input type="checkbox" id="rememberMe" checked> Stay signed in on this device</label>';
+  const stay=()=>localStorage.ephemeral?'':'<label class="stay"><input type="checkbox" id="rememberMe" '+(network?'':'checked')+'> Stay signed in on this device</label>';
   function profile(){
     if(!me){
       const create=primary==='signup';
-      modal('profile','Account',tabs([['signup','Sign up'],['signin','Sign in']],primary)+
+      const choice=canConnect?'<div class="where" role="group" aria-label="Account location">'+
+        button('onlineAccount',icon('globe')+'Online','chip'+(network?' selected':''))+
+        button('localAccount',icon('user')+'This device','chip'+(!network?' selected':''))+'</div>':'';
+      const info=network?(create?'Use a nickname and a unique game passcode. Keep it safe. There’s no email reset.':
+        'Sign in on any device to load your progress. For an older local account, choose This device.'):
+        localStorage.ephemeral?'Temporary session. Save a backup before closing.':
+        'Only this browser can use these accounts. Sign in here for your existing saves or the Ark sandbox.';
+      modal('profile','Account',choice+tabs([['signup','Sign up'],['signin','Sign in']],primary)+
         field('Username','username','',18,'e.g. comet_chick')+
         (create?field('Display name','displayName','',24,'e.g. Star Chicken'):'')+
-        field(network?'Password · 8+ characters':'Local passcode · 4+ characters','secret','',88,'Choose one just for this game','password')+stay()+
-        note(network?'Your account stays on this game server. Use a nickname.':localStorage.ephemeral?'Temporary session. Save a profile before closing to keep your progress.':'Use a nickname and a separate passcode. Profiles stay in this browser.')+
-        '<div class="foot compact">'+button('login',create?'Create account':'Sign in','big')+'</div>'+
-        transferButtons()+note('Save your guest progress or upload a previous profile.'));
+        field(network?(create?'Game passcode · 10+ characters':'Game passcode'):'Local passcode · 4+ characters','secret','',88,create?'Choose one just for this game':'Enter your passcode','password')+stay()+
+        '<p class="onlineHint">'+info+'</p>'+
+        '<div class="foot compact">'+button('login',create?(network?'Create online account':'Create account'):'Sign in','big')+'</div>'+
+        transferButtons()+note('Save guest progress or upload a previous profile.'));
     }else{
       const cleared=save.best.filter(n=>n===100).length,earned=prizes.filter(m=>wonPrize(save,m)).length;
       modal('profile','My profile',navAccount('account')+`
         <div class="person playerCard">
           <div class="avatarSlot">${avatar(save)}</div>
-          <div><strong>${esc(me.display)}</strong><span class="desc">${esc('@'+me.user)} · ${mode}</span>
+          <div><strong>${esc(me.display)}</strong><span class="desc">${esc('@'+me.user)} · ${mode()}</span>
           <div class="imageActions">${button('photo',icon('upload')+'Upload picture')}${save.avatar?button('noPhoto','Remove'):''}</div></div>
         </div>
         <div class="profileStats">
@@ -3210,9 +3399,10 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
           ${isArk()?'<span><b>'+designs.flat().length+' / '+designs.flat().length+'</b>Skins</span>':'<span><b>'+earned+' / 8</b>Rewards</span>'}
         </div>`+
         (isArk()?'<div class="arkActions">'+button('skins',icon('skins')+'All skins')+button('cheats',icon('bolt')+'Cheats','chip cheatKey')+'</div>':'')+
+        (network?'<div class="cloudLine">'+icon('globe')+'<span id="saveStatus" role="status">'+esc(saveMessage)+'</span>'+button('syncProfile','Sync now')+'</div>':'')+
         field('Display name','displayName',me.display)+
         '<div class="rowBtns profileActions">'+button('logout','Sign out','chip quiet')+button('rename','Save name','chip selected')+'</div>'+
-        transferButtons()+note(network?'Progress syncs to this server. Save a profile to take your drafts with you.':localStorage.ephemeral?'Temporary session. Save your profile before closing or updating.':'Use the same browser and file name for updates. Save a profile before moving the game.')); 
+        transferButtons()+note(network?'Progress, skins, pictures and settings sync online. Use Save profile to move drafts. Sign out to switch to This device.':localStorage.ephemeral?'Temporary session. Save your profile before closing or updating.':canConnect?'Sign out to switch to Online. To move progress, save a profile here and upload it to an online account with the same username.':'Use the same browser and file name for updates. Save a profile before moving the game.')); 
     }
   }
   function homePicture(){
@@ -3296,7 +3486,7 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
     if(!me&&u){
       const exists=!network&&readClub().users.some(q=>q.user===u.user);
       if(network||exists){
-        prompt=field(network?'Account password':'Local passcode','restorePin','',88,'Sign in to restore','password')+stay();
+        prompt=field(network?'Online game passcode':'Local passcode','restorePin','',88,'Sign in to restore','password')+stay();
         action='Sign in & restore';info='This backup belongs to @'+u.user+'. Sign in to merge it with your progress.';
       }else{
         prompt=field('New local passcode · 4+ characters','restorePin','',88,'Choose a passcode','password')+stay();
@@ -3318,7 +3508,7 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
     try{
       if(!me&&u){
         const pin=$('restorePin').value;
-        if(pin.length<(network?8:4))throw Error('Check the length of your passcode.');
+        if(pin.length<(network?10:4))throw Error('Check the length of your passcode.');
         await rpc(p.create?'signup':'signin',{...u,pin,stay:!!$('rememberMe')?.checked});
       }
       if(u&&me?.user!==u.user)throw Error('Sign in to restore this account.');
@@ -3349,14 +3539,15 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
     const user=$('username').value.trim().toLowerCase(),pin=$('secret').value,display=$('displayName')?.value.trim();
     if(!validName(user))throw Error('Use 3–18 letters, numbers or underscores. Start with a letter.');
     if(primary==='signup'&&!displayOk(display))throw Error('Enter a display name.');
-    if(pin.length<(network?8:4))throw Error('Choose a longer passcode.');
+    if(network&&user==='ark')throw Error('For Ark, choose This device and Sign in.');
+    if(pin.length<(network?10:4))throw Error(network?'Use at least 10 characters for your game passcode.':'Choose a longer passcode.');
     if(btn)btn.disabled=true;
     try{await rpc(primary,{user,display,pin,stay:!!$("rememberMe")?.checked});profile();toast(isArk()?'All skins unlocked · Cheats ready':'Welcome, '+me.display+'!');}
     finally{if(btn)btn.disabled=false;}
   }
   function social(){
     if(!me){profile();return;}
-    people=[...links,...guestShelf];
+    people=[...links,...guestShelf.filter(p=>!links.some(e=>e.user===p.user))];
     const blocks=people.map((p,i)=>`<div class="listRow"><div><strong>${esc(p.display)}</strong><small>${esc('@'+p.user)} · ${{friend:'Friend',request:'Wants to add you',pending:'Sent',card:'Friend code'}[p.status]}</small></div>
       ${p.status==='request'?button('accept','Accept','chip selected',i):''}
       ${p.status==='friend'||p.status==='card'?button('friendGames','Games','chip',i):''}
@@ -3399,7 +3590,7 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
     const rows=view.map((p,i)=>`<button class="pick post" data-act="openGame" data-id="${i}" style="--tint:${songs[p.game.theme].color}">
       ${badge(p.game.parts[0][0])}<span class="chosen"><strong>${esc(p.game.name)}</strong><span class="desc">${esc('@'+p.user)} · ${p.game.parts.length} sections · ${p.game.bpm} BPM</span></span><i>${icon('play')}</i></button>`).join('');
     modal('arcade','Arcade',tabs([['arcade','All games'],['byFriends','Friends'],['mine','My games']],tab==='all'?'arcade':tab==='friends'?'byFriends':'mine')+
-      note(filter?'Games by @'+esc(filter):network?'Games published on this server and imported games.':'Games published in this browser and imported by code.')+
+      note(filter?'Games by @'+esc(filter):network?'Play levels from other players or enter a game code.':'Games published in this browser and imported by code.')+
       '<div class="scrollList">'+(rows||note('No games here yet. Build one or enter a game code.'))+'</div>'+
       '<div class="foot">'+button('importGame','Enter code','big alt')+button('create','Create','big')+'</div>');
   }
@@ -3525,7 +3716,7 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
     const g=checkGame(draft.game);
     if(!me){fromEditor=true;primary='signup';profile();toast('Sign in to publish. Your draft is saved.');return;}
     modal('publish','Publish',note(esc(g.name)+' by @'+esc(me.user))+
-      note(network?'Players on this server can see your game, username and display name.':'This adds your game to Arcade in this browser. Share the code or HTML file to let other people play.')+
+      note(network?'Anyone in the online Arcade can see your game, username and display name.':'This adds your game to Arcade in this browser. Share the code or HTML file to let other people play.')+
       '<div class="foot">'+button('backEdit','Edit','big alt')+button('confirmPublish','Publish','big')+'</div>');
   }
   function returnButton(r){
@@ -3541,6 +3732,8 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
       '<div class="foot">'+button('again','Play again','big alt')+button('returnCustom',testing?'Edit':'Details','big')+'</div>',false);
   }
   Object.assign(commands,{
+    onlineAccount:()=>chooseAccount(true),localAccount:()=>chooseAccount(false),
+    syncProfile:async()=>{await rpc('sync');profile();toast('Progress synced');},
     account:()=>{fromEditor=false;pendingProfile=null;profile();},
     photo:()=>readFile('avatarFile'),noPhoto:()=>{save.avatar='';persist();homePicture();profile();},
     backup,saveProfile,upload,chooseProfile:()=>readFile('profileFile'),reviewText:async()=>review($('profileText').value.trim()),restoreProfile,
@@ -3561,7 +3754,7 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
       if(people[i].status==='card'){guestShelf=guestShelf.filter(p=>p.user!==people[i].user);write('ps.contacts.'+who(),guestShelf);}
       else await rpc('remove',{user:people[i].user});social();
     },
-    arcade:async()=>{await rpc('state');arcade();},
+    arcade:async()=>{try{await rpc('state');}catch(e){toast(e.message);}arcade();},
     byFriends:()=>me?arcade('friends'):profile(),mine:()=>me?arcade('mine'):profile(),
     friendGames:i=>arcade('friends',people[i].user),
     importGame:()=>modal('import','Enter code','<label class="field">Game code<textarea id="gameCode" maxlength="38000" rows="4" placeholder="PG1-…"></textarea></label><div class="foot">'+button('arcade','Back','big alt')+button('importNow','Open game','big')+'</div>'),
@@ -3587,18 +3780,20 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
     confirmPublish:async()=>{
       await rpc('publish',{id:draft.id,game:checkGame(draft.game)});
       activePost=published.find(p=>p.user===me.user&&p.id===draft.id);
-      shareGame();toast(network?'Published to the server!':'Published to this browser’s Arcade!');
+      shareGame();toast(network?'Published to the online Arcade!':'Published to this browser’s Arcade!');
     }
   });
   function init(){
-    readShelf();
-    if(network)rpc('state').catch(()=>toast('Couldn’t reach the game server.'));
-    else{
-      const remembered=read(keepKey,null);
-      if(remembered&&validName(remembered.user)&&typeof remembered.session==='string'&&remembered.session&&
-         readClub().users.some(u=>u.user===remembered.user&&u.session===remembered.session)){
-        applyState(localResult(remembered.user),'state');
-      }
+    const remembered=read(keepKey,null);
+    if(!cloud?.active()&&remembered&&validName(remembered.user)&&typeof remembered.session==='string'&&remembered.session&&
+       readClub().users.some(u=>u.user===remembered.user&&u.session===remembered.session)){
+      network=false;
+      applyState(localResult(remembered.user),'state');
+    }else{
+      readShelf();
+      if(network&&cloud.active())rpc('state').catch(e=>{
+        cloud.forget();toast(e.expired?'Session expired. Sign in again in Account.':'Offline. Your saved progress is here when you sign in again.');
+      });
     }
     if(embedded){
       try{details(safePost(decode(embedded,'PG1')));}catch{toast('Invalid game file.');}
@@ -4701,6 +4896,7 @@ function markChoice(act,i){
   });
 }
 document.addEventListener('click',e=>{
+  if($('arcade').dataset.wait){e.preventDefault();return;}
   const button=e.target.closest('button[data-act]');
   if(!button){
     if(e.target===$('veil') && state!=='won')commands.close();
@@ -4722,6 +4918,7 @@ function down(){
 }
 function up(){held=keys.size+pointers.size>0;}
 canvas.addEventListener('pointerdown',e=>{
+  if($('arcade').dataset.wait){e.preventDefault();return;}
   if(e.button!==0)return;
   e.preventDefault();
   if(state==='playing'){
@@ -4736,6 +4933,7 @@ for(const type of ['pointercancel','pointerup','lostpointercapture']){
 }
 canvas.addEventListener('contextmenu',e=>e.preventDefault());
 window.addEventListener('keydown',e=>{
+  if($('arcade').dataset.wait){e.preventDefault();return;}
   const code=keyCode(e);
   const editing=state==='keyCapture';
   if(e.ctrlKey||e.metaKey||e.altKey||e.isComposing)return;
