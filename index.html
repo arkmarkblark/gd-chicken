@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="referrer" content="no-referrer">
-<meta name="pulse-release" content="12-chicken-dash">
+<meta name="pulse-release" content="13-account-saves">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
 <meta name="theme-color" content="#130b35">
 <meta name="application-name" content="Chicken Dash">
@@ -61,6 +61,13 @@ svg{display:block;height:auto;width:100%;overflow:visible}
 #inputHint i{width:1.19em;margin-right:-.25em;color:#f9f5ff}
 kbd{padding:.26em .52em;border:1.5px solid #a392d7;border-bottom-width:3px;border-radius:.36em;font:900 .81em/1 Arial,sans-serif;color:#eeeaff;letter-spacing:.065em}
 #inputHint .touch{display:none}
+#savedTrack{display:flex;gap:1em;align-items:center;color:#edeaff;font:800 clamp(12px,min(3.7vw,2vh),20px)/1 Arial,sans-serif;font-variant-numeric:tabular-nums;text-shadow:0 2px #0b061d}
+#savedTrack span{display:inline-flex;gap:.35em;align-items:center}
+#savedTrack svg{width:1.16em;height:1.16em;color:#ffe34d}
+#savedTrack .keptGems svg{color:var(--mint)}
+#savedTrack .keptPractice svg{color:#cea1ff}
+@media(max-height:480px){#savedTrack{font-size:clamp(9px,2.7vh,13px)}}
+
 #progress{position:absolute;left:50%;transform:translateX(-50%);width:42%;display:flex;align-items:center;gap:12px}
 #bar{height:clamp(12px,2.24vh,19px);flex:1;position:relative;border:3px solid #140a34;background:#160a38;border-radius:50px;box-shadow:0 0 0 1.5px #ab95e9,inset 0 3px 5px #090621;overflow:hidden}
 #fill{position:absolute;inset:0}
@@ -917,7 +924,7 @@ kbd{padding:.26em .52em;border:1.5px solid #a392d7;border-bottom-width:3px;borde
   <section id="home" aria-label="Main menu">
     <div class="tools">
       <div class="crew"><button class="tool account" data-act="account" title="Account and friends" aria-label="Account and friends"><i data-icon="user"></i><span id="myName">Account</span></button>
-      <div id="gems" class="counter" aria-label="Gems collected"><i data-icon="gem"></i><b id="total">0</b><span id="gemCap">/ 86</span></div></div>
+      <div id="gems" class="counter" aria-label="Gems collected"><i data-icon="gem"></i><b id="total">0</b><span id="gemCap">/ 84</span></div></div>
       <div class="right">
         <button class="tool" data-act="skins" data-icon="skins" aria-label="Skins for every form" title="Skins"></button>
         <button class="tool" data-act="music" data-icon="note" aria-label="Choose music" title="Music"></button>
@@ -940,6 +947,7 @@ kbd{padding:.26em .52em;border:1.5px solid #a392d7;border-bottom-width:3px;borde
     <div class="track">
       <button data-act="levels" aria-label="Select a track"><span class="bars"><i></i><i></i><i></i><i></i><i></i></span><span id="now"></span><span class="bars"><i></i><i></i><i></i><i></i><i></i></span></button>
       <div id="inputHint"><span class="desktop">Press <kbd id="startKey">Space</kbd> or <i data-icon="mouse"></i> click to play</span><span class="touch">Tap play to start</span></div>
+      <div id="savedTrack" hidden></div>
     </div>
   </section>
   <section id="hud" aria-label="Game controls" hidden>
@@ -3746,28 +3754,42 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
     if(op!=='state')write(localKey,db);
     return localResult(user);
   }
-  // A local snapshot is written first. Save one batch at a time. If a write
-  // fails the newest snapshot stays queued for reconnect or the next sign-in.
-  let pendingSave=null,saving=null,syncTimer,lastSync='',changing=false;
-  let saveMessage='Cloud saved',busy=false;
+  // Store every new best locally. Batch progress during play and send the
+  // latest snapshot promptly on gems, crashes, level changes and sign-out.
+  let pendingSave=null,saving=null,syncTimer=null,syncAt=0,failures=0,lastSync='',changing=false;
+  let saveMessage='',busy=false;
   const dirtyKey=user=>'ps.cloud.pending.1.'+user;
   function status(message){
     saveMessage=message;
     const label=$('saveStatus');
-    if(label)label.textContent=message;
+    if(label&&label.textContent!==message)label.textContent=message;
   }
   function markDirty(user,on){
     try{if(on)localStorage.setItem(dirtyKey(user),'1');else localStorage.removeItem(dirtyKey(user));}catch{}
   }
-  function queueProfile(s,key){
-    if(!network||changing||!me||key!=='pulseShift.1.online.'+me.user)return;
+  function scheduleSync(delay){
+    const due=Date.now()+delay;
+    if(syncTimer&&syncAt<=due)return;
+    clearTimeout(syncTimer);syncAt=due;
+    syncTimer=setTimeout(flushProfile,delay);
+  }
+  function queueProfile(s,key,rolling,written){
+    if(changing||!me)return;
+    if(!network){
+      status(written?'Progress saved on this device':localStorage.ephemeral?'Temporary session':'Storage full · Back up your profile');
+      return;
+    }
+    if(key!=='pulseShift.1.online.'+me.user)return;
     const json=JSON.stringify(s);
-    if(json===lastSync)return;
-    pendingSave={owner:me.user,json};lastSync=json;markDirty(me.user,true);
-    status(cloud.active()?'Saving…':'Sign in again to sync');
-    clearTimeout(syncTimer);syncTimer=setTimeout(flushProfile,350);
+    if(json!==lastSync){
+      if(!pendingSave)markDirty(me.user,true);
+      pendingSave={owner:me.user,json};lastSync=json;
+      if(!failures)status(cloud.active()?'Saving…':'Sign in again to sync');
+    }
+    if(pendingSave&&cloud.active()&&!saving&&!failures)scheduleSync(rolling?6000:350);
   }
   async function flushProfile(){
+    clearTimeout(syncTimer);syncTimer=null;
     if(saving)return saving;
     if(!pendingSave||!network||!me)return true;
     if(!cloud.active()){status('Sign in again to sync');return false;}
@@ -3776,12 +3798,15 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
         const item=pendingSave;
         try{
           const reply=await cloud.request('saveProgress',{owner:item.owner,progress:JSON.parse(item.json)});
-          if(reply.saved!==true)throw Error('Save unavailable.');
           if(item.owner!==me?.user||!network)return false;
+          if(reply.saved!==true||!['best','practiceBest','gems'].every(k=>
+              Array.isArray(reply[k])&&reply[k].length===songs.length&&reply[k].every(Number.isInteger)))throw Error('Incomplete save.');
+          failures=0;
           if(pendingSave===item){
             pendingSave=null;markDirty(item.owner,false);status('Cloud saved');
           }
-          // A different device may have won new gems since this tab was opened.
+          // Keep records returned by another device without losing a more
+          // recent local run, including one completed while this request ran.
           let changed=false;
           for(let i=0;i<save.best.length;i++){
             const best=Math.max(save.best[i],reply.best[i]),practice=Math.max(save.practiceBest[i],reply.practiceBest[i]);
@@ -3796,8 +3821,14 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
             if(getState()==='home')refreshUI();
           }
         }catch(e){
-          status(e.expired?'Sign in again to sync':'Save pending · Retry');
-          if(getState()!=='playing')toast(e.expired?e.message:'Cloud save pending. Retry in Account.');
+          if(!network||item.owner!==me?.user)return false;
+          if(e.expired||!cloud.active())status('Sign in again to sync');
+          else{
+            const delay=Math.min(60000,2000*2**Math.min(failures++,5));
+            status('Sync pending · Retrying');
+            scheduleSync(delay);
+          }
+          if(getState()!=='playing'&&(e.expired||failures===1))toast(e.expired?e.message:'Cloud save pending. Retrying automatically.');
           return false;
         }
       }
@@ -3805,30 +3836,38 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
     })();
     try{return await saving;}finally{saving=null;}
   }
+  function restoreSession(){
+    // Only an expired session or an explicit account switch ends a sign-in.
+    rpc('state').catch(e=>toast(e.expired?'Session expired. Sign in again in Account.':'Offline. Reconnect in Account to load your save.'));
+  }
   if(canConnect){
     window.addEventListener('pagehide',flushProfile);
-    window.addEventListener('online',flushProfile);
+    window.addEventListener('online',()=>{
+      if(!me&&network&&cloud.active()&&!busy&&getState()==='home')restoreSession();
+      else flushProfile();
+    });
     document.addEventListener('visibilitychange',()=>{if(document.hidden)flushProfile();});
   }
+
   function applyState(data,op){
     const previous=me?.user;
     me=data.me;links=data.links||[];
     if(Array.isArray(data.games))published=data.games.map(adaptPost);
     if(previous!==me?.user){
-      changing=true;lastSync='';pendingSave=null;clearTimeout(syncTimer);
+      changing=true;lastSync='';pendingSave=null;failures=0;clearTimeout(syncTimer);syncTimer=null;
       try{
-        const fresh=!network&&op==='signup'&&!(pendingProfile&&getState()==='restore')?clone(save):null;
+        const fresh=op==='signup'&&!(pendingProfile&&getState()==='restore')?clone(save):null;
         const user=me?(network?'online.':'')+me.user:'';
         switchSave(user,isArk());
-        if(fresh)Object.assign(save,mergeProgress(save,fresh));
         if(network&&me){
           const dirty=read(dirtyKey(me.user),0)===1;
           if(data.progress){
             Object.assign(save,mergeProgress(save,data.progress,!dirty));
             if(!dirty)lastSync=JSON.stringify(loadProgress(data.progress));
-          }else if(op==='signup')Object.assign(save,loadProgress({}));
+          }
           status('Cloud saved');
         }
+        if(fresh)Object.assign(save,mergeProgress(save,fresh));
         readShelf();
       }finally{changing=false;}
       persist();refreshUI();
@@ -3846,7 +3885,11 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
     busy=true;
     root.dataset.wait=op==='signup'?'Creating account…':op==='signin'?'Signing in…':op==='logout'?'Signing out…':network?'Connecting…':'Loading…';
     try{
-      if(!network){applyState(await local(op,a),op);return;}
+      if(!network){
+        const result=await local(op,a);
+        if(result.me&&cloud?.active())cloud.forget();
+        applyState(result,op);return;
+      }
       if(op==='logout'){
         const synced=await flushProfile();
         let offline=false;
@@ -3887,11 +3930,12 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
       const choice=canConnect?'<div class="where" role="group" aria-label="Account location">'+
         button('onlineAccount',icon('globe')+'Online','chip'+(network?' selected':''))+
         button('localAccount',icon('user')+'This device','chip'+(!network?' selected':''))+'</div>':'';
-      const info=network?(create?'Use a nickname and a unique game passcode. Keep it safe. There’s no email reset.':
-        'Sign in on any device to load your progress. For an older local account, choose This device.'):
+      const info=network?(create?'Keep your guest progress with a new account. Use a unique passcode. There’s no email reset.':
+        'Sign in for your cloud saves. Ark and other local profiles use This device.'):
         localStorage.ephemeral?'Temporary session. Save a backup before closing.':
-        'Only this browser can use these accounts. Sign in here for your existing saves or the Ark sandbox.';
-      modal('profile','Account',choice+tabs([['signup','Sign up'],['signin','Sign in']],primary)+
+        'Progress saves automatically in this browser, including Ark’s assisted runs.';
+      const reconnect=network&&cloud.active()?'<div class="cloudLine">'+icon('globe')+'Session offline'+button('reconnect','Reconnect')+'</div>':'';
+      modal('profile','Account',reconnect+choice+tabs([['signup','Sign up'],['signin','Sign in']],primary)+
         field('Username','username','',18,'e.g. comet_chick')+
         (create?field('Display name','displayName','',24,'e.g. Star Chicken'):'')+
         field(network?(create?'Game passcode · 10+ characters':'Game passcode'):'Local passcode · 4+ characters','secret','',88,create?'Choose one just for this game':'Enter your passcode','password')+stay()+
@@ -3912,10 +3956,10 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
           ${isArk()?'<span><b>'+designs.flat().length+' / '+designs.flat().length+'</b>Skins</span>':'<span><b>'+earned+' / '+prizes.length+'</b>Rewards</span>'}
         </div>`+
         (isArk()?'<div class="arkActions">'+button('skins',icon('skins')+'All skins')+button('cheats',icon('bolt')+'Cheats','chip cheatKey')+'</div>':'')+
-        (network?'<div class="cloudLine">'+icon('globe')+'<span id="saveStatus" role="status">'+esc(saveMessage)+'</span>'+button('syncProfile','Sync now')+'</div>':'')+
+        '<div class="cloudLine">'+icon(network?'globe':'checkpoint')+'<span id="saveStatus" role="status">'+esc(saveMessage)+'</span>'+(network?button('syncProfile','Sync now'):'')+'</div>'+
         field('Display name','displayName',me.display)+
         '<div class="rowBtns profileActions">'+button('logout','Sign out','chip quiet')+button('rename','Save name','chip selected')+'</div>'+
-        transferButtons()+note(network?'Progress, skins, pictures and settings sync online. Use Save profile to move drafts. Sign out to switch to This device.':localStorage.ephemeral?'Temporary session. Save your profile before closing or updating.':canConnect?'Sign out to switch to Online. To move progress, save a profile here and upload it to an online account with the same username.':'Use the same browser and file name for updates. Save a profile before moving the game.')); 
+        transferButtons()+note(network?'Your bests, gems, skins and settings sync online. Save a profile to move drafts.':localStorage.ephemeral||storageWarned?'Save a profile backup before closing.':isArk()?'Ark keeps assisted clears and gems in this browser. Use a backup to play on another device.':'Your bests, gems, skins and settings stay in this browser. Use a backup to move them.'));
     }
   }
   function homePicture(){
@@ -3994,6 +4038,7 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
   }
   function review(raw){
     const p=unpack(raw),u=p.player;
+    if(!me&&network&&u?.user==='ark')chooseAccount(false);
     let prompt='',action='Restore',info='Your best scores and gems are kept. Backup settings and equipped skins will be applied.';
     if(me&&u&&me.user!==u.user)throw Error('Sign out first to restore @'+u.user+'.');
     if(!me&&u){
@@ -4051,11 +4096,16 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
   async function login(i,btn){
     const user=$('username').value.trim().toLowerCase(),pin=$('secret').value,display=$('displayName')?.value.trim();
     if(!validName(user))throw Error('Use 3–18 letters, numbers or underscores. Start with a letter.');
+    if(network&&user==='ark'){
+      const loginOnly=primary==='signin',staySigned=!!$('rememberMe')?.checked;
+      chooseAccount(false);$('username').value=user;
+      if(!loginOnly){$('secret').focus();toast('Sign in to Ark on this device.');return;}
+      if($('rememberMe'))$('rememberMe').checked=staySigned;
+    }
     if(primary==='signup'&&!displayOk(display))throw Error('Enter a display name.');
-    if(network&&user==='ark')throw Error('For Ark, choose This device and Sign in.');
     if(pin.length<(network?10:4))throw Error(network?'Use at least 10 characters for your game passcode.':'Choose a longer passcode.');
     if(btn)btn.disabled=true;
-    try{await rpc(primary,{user,display,pin,stay:!!$("rememberMe")?.checked});profile();toast(isArk()?'All skins unlocked · Cheats ready':'Welcome, '+me.display+'!');}
+    try{await rpc(primary,{user,display,pin,stay:!!$("rememberMe")?.checked});profile();toast(isArk()?'Ark · Autosave on this device':'Welcome, '+me.display+'!');}
     finally{if(btn)btn.disabled=false;}
   }
   function social(){
@@ -4247,6 +4297,7 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
   Object.assign(commands,{
     onlineAccount:()=>chooseAccount(true),localAccount:()=>chooseAccount(false),
     syncProfile:async()=>{await rpc('sync');profile();toast('Progress synced');},
+    reconnect:async()=>{await rpc('state');profile();},
     account:()=>{fromEditor=false;pendingProfile=null;profile();},
     photo:()=>readFile('avatarFile'),noPhoto:()=>{save.avatar='';persist();homePicture();profile();},
     backup,saveProfile,upload,chooseProfile:()=>readFile('profileFile'),reviewText:async()=>review($('profileText').value.trim()),restoreProfile,
@@ -4304,9 +4355,7 @@ function makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgre
       applyState(localResult(remembered.user),'state');
     }else{
       readShelf();
-      if(network&&cloud.active())rpc('state').catch(e=>{
-        cloud.forget();toast(e.expired?'Session expired. Sign in again in Account.':'Offline. Your saved progress is here when you sign in again.');
-      });
+      if(network&&cloud.active())restoreSession();
     }
     if(embedded){
       try{details(safePost(decode(embedded,'PG1')));}catch{toast('Invalid game file.');}
@@ -4430,25 +4479,49 @@ function loadProgress(old={},allSkins=canCheat){
 let savedProgress;
 try{savedProgress=JSON.parse(localStorage.getItem(storeKey)||'{}');}catch{}
 const save=loadProgress(savedProgress);
-// Stable profile schema. Importing a backup never lowers an existing record.
-function mergeProgress(current,incoming,preferIncoming=true){
-  const a=loadProgress(current),b=loadProgress(incoming);
-  const out=loadProgress(preferIncoming?b:a);
+// Best percentages only increase. Gems are per-level bit masks, so combine
+// them even if a second tab collected a different gem at a lower percentage.
+function includeRecords(out,other){
   songs.forEach((_,i)=>{
-    out.best[i]=Math.max(a.best[i],b.best[i]);
-    out.practiceBest[i]=Math.max(a.practiceBest[i],b.practiceBest[i]);
-    out.gems[i]=a.gems[i]|b.gems[i];
-    const l=a.previous[i],r=b.previous[i];
-    if(l||r)out.previous[i]={best:Math.max(l?.best||0,r?.best||0),gems:(l?.gems||0)|(r?.gems||0)};
+    out.best[i]=Math.max(out.best[i],other.best[i]);
+    out.practiceBest[i]=Math.max(out.practiceBest[i],other.practiceBest[i]);
+    out.gems[i]|=other.gems[i];
+    const l=out.previous[i],r=other.previous[i];
+    if(r)out.previous[i]={best:Math.max(l?.best||0,r.best),gems:(l?.gems||0)|r.gems};
   });
   return out;
 }
-let afterSave=null,storageWarned=false;
-const persist=()=>{
-  try{localStorage.setItem(storeKey,JSON.stringify(save));}
-  catch{if(!storageWarned){storageWarned=true;toast('Storage full. Save a profile backup in Account.');}}
-  if(afterSave)afterSave(save,storeKey);
+function mergeProgress(current,incoming,preferIncoming=true){
+  const a=loadProgress(current),b=loadProgress(incoming);
+  return preferIncoming?includeRecords(b,a):includeRecords(a,b);
+}
+let afterSave=null,storageWarned=false,lastStored=null;
+const persist=(rolling=false)=>{
+  let written=false;
+  try{
+    const prior=localStorage.getItem(storeKey);
+    if(prior&&prior!==lastStored){
+      let snapshot;
+      try{snapshot=JSON.parse(prior);}catch{}
+      if(snapshot)includeRecords(save,loadProgress(snapshot));
+    }
+    const json=JSON.stringify(save);
+    if(prior!==json)localStorage.setItem(storeKey,json);
+    lastStored=json;written=!localStorage.ephemeral;
+    storageWarned=false;
+  }catch{
+    if(!storageWarned){storageWarned=true;toast('Storage full. Save a profile backup in Account.');}
+  }
+  if(afterSave)afterSave(save,storeKey,rolling,written);
 };
+window.addEventListener('storage',e=>{
+  if(e.key!==storeKey||!e.newValue||e.newValue===lastStored)return;
+  let other;
+  try{other=JSON.parse(e.newValue);}catch{return;}
+  includeRecords(save,loadProgress(other));
+  if(state==='home')refreshUI();
+});
+
 const count=x=>x.toString(2).split('1').length-1;
 const two=x=>String(x).padStart(2,'0');
 const all=(s)=>document.querySelectorAll(s);
@@ -4475,6 +4548,14 @@ function refreshUI(){
   $('gemCap').textContent='/ '+songs.reduce((v,s)=>v+s.sequence.length,0);
   $('total').textContent=save.gems.reduce((n,x)=>n+count(x),0);
   $('now').innerHTML='<small>'+two(save.level+1)+'</small> &nbsp;'+songs[save.level].name;
+  const i=save.level,best=save.best[i],practice=save.practiceBest[i],gems=count(save.gems[i]);
+  const show=best>0||practice>0||gems>0;
+  $('inputHint').hidden=show;$('savedTrack').hidden=!show;
+  $('savedTrack').innerHTML=show?
+    '<span>'+icon('trophy')+'Best '+best+'%</span>'+
+    '<span class="keptGems" aria-label="'+gems+' gems">'+icon('gem')+gems+' / '+songs[i].sequence.length+'</span>'+
+    (practice?'<span class="keptPractice">'+icon('practice')+'Practice '+practice+'%</span>':''):'';
+
   let fs=document.fullscreenElement;
   for(const [name,which,txt,k] of [['audio',save.audio?'sound':'mute',save.audio?'Mute':'Unmute',bound(7)],['screen',fs?'shrink':'expand',fs?'Exit fullscreen':'Fullscreen',bound(8)]]){
     akey(name).forEach(el=>{
@@ -4845,7 +4926,7 @@ function resume(){
   hidePanel();state='playing';last=0;clearInputs();syncCheats();if(!f.crash&&!f.ready)startMusic();
 }
 function previousBest(){
-  return run.assisted||run.training>=0||run.custom?null:(run.practice?save.practiceBest:save.best)[run.level];
+  return run.training>=0||run.custom?null:(run.practice?save.practiceBest:save.best)[run.level];
 }
 let flashTimer;
 function resetBest(){
@@ -4862,18 +4943,19 @@ function flashBest(pct){
 function checkBest(){
   if(f.target===null||state!=='playing'||f.crash||f.ready)return;
   const n=progress();
+  if(n>previousBest())record(true);
   if(!f.broke&&n>f.target&&n<100){
     f.broke=true;flashBest(n);
   }else if(f.broke&&!$('bestFlash').hidden)$('bestFlash').querySelector('b').textContent=n+'%';
 }
-function record(){
-  if(!run||run.assisted||run.training>=0||run.custom)return;
+function record(rolling=false){
+  if(!run||!f||run.training>=0||run.custom||(run.assisted&&!canCheat))return;
   const l=run.level,n=progress(),scores=run.practice?save.practiceBest:save.best;
   if(n>scores[l])scores[l]=n;
   // Newly inserted sections use spare bits, so every original gem stays put.
   const gemSlots=l===1?[0,6,1,2,3,7,4,5]:l===4?[0,1,6,2,3,4,7,5]:null;
   if(!run.practice)for(const i of f.found)save.gems[l]|=1<<(gemSlots?gemSlots[i]:i);
-  persist();
+  persist(rolling);
 }
 function finishReward(){
   const m=prizes[run.level],i=prizeSlots[run.level];
@@ -4886,7 +4968,7 @@ function complete(){
   f.cleared=true;f.beat=run.length;updateHud();record();music.stop();music.fx('win');$('bestFlash').hidden=true;
   if(run.assisted){
     modal('won','Cheat clear!',`<p class="sub">${studio.escape(run.song.name)} · 100%</p>
-      <p class="cheatNote">${icon('bolt')} Best scores and gems stay unchanged.</p>
+      <p class="cheatNote">${icon('bolt')} ${run.custom||run.training>=0?'Course complete':(storageWarned||localStorage.ephemeral?'Temporary session':(run.practice?'Practice best saved':'Clear saved')+' on this device')}</p>
       ${run.custom?studio.returnButton(run):''}
       <div class="foot">${smallBtn('home','home','Main menu')}${run.custom||run.practice?'':smallBtn('again','restart','Play again')}
       ${run.custom||run.practice?'<button class="big" data-act="again">Play again</button>':'<button class="big" data-act="next">'+icon('play')+'Next level</button>'}</div>`,false);
@@ -5074,11 +5156,11 @@ function usingCheats(){
   return canCheat&&(cheats.noclip||cheats.fly||cheats.speed!==1);
 }
 function cheatSummary(){
-  return [cheats.noclip&&'Noclip',cheats.fly&&'Fly',cheats.speed!==1&&cheats.speed+'×'].filter(Boolean).join(' · ')||'No score';
+  return [cheats.noclip&&'Noclip',cheats.fly&&'Fly',cheats.speed!==1&&cheats.speed+'×'].filter(Boolean).join(' · ')||'Assisted';
 }
 function syncCheats(force=false){
   if(canCheat&&(force||usingCheats())){
-    run.assisted=true;f.target=null;f.broke=false;$('bestFlash').hidden=true;
+    run.assisted=true;$('bestFlash').hidden=true;
   }
   const tag=$('cheatBadge');tag.hidden=!run.assisted;
   if(run.assisted)tag.querySelector('span').textContent=cheatSummary();
@@ -5087,7 +5169,7 @@ let cheatParent='home';
 function openCheats(keyboard=false){
   if(!canCheat||!['home','profile','paused','playing'].includes(state))return;
   cheatParent=state;
-  if(state==='playing')music.stop();
+  if(state==='playing'){music.stop();record();}
   const label=run?(run.training>=0?formOf(run.training).name+' training':studio.escape(run.song.name)):songs[save.level].name;
   const toggle=(act,id,name,hint,symbol)=>`<button class="switchCheat" data-act="${act}" id="${id}">
     <i>${icon(symbol)}</i><span><strong>${name}</strong><small>${hint}</small></span><b></b></button>`;
@@ -5119,7 +5201,7 @@ function openCheats(keyboard=false){
       <button class="chip" data-act="cheatReset">${icon('restart')}${run?.assisted?'Reset & restart':'Reset'}</button>
       <button class="big" data-act="cheatApply">${icon('play')}${run?'Resume':'Play'}</button>
     </div>
-    <div class="cheatHint">${shortcut}${shortcut?'opens Cheats. ':''}Assisted runs skip scores and gems.</div>`);
+    <div class="cheatHint">${shortcut}${shortcut?'opens Cheats. ':''}Ark saves assisted runs. Only gems you collect count.</div>`);
   refreshCheats();
   if(keyboard){$('cheatCommand').value='/';$('cheatCommand').focus();}
 }
@@ -5194,6 +5276,7 @@ function jumpToPercent(pct){
   // changes, warp offsets, jump pads and gravity. Don't award skipped gems.
   for(let i=1;i<=f.frames;i++)advance(f.p,i*DT,false,false,section.items,true);
   f.beat=section.start+f.frames*DT;
+  record();
   // A ground spawn underneath an air ring would make the boost unreachable.
   const m=baseMode(f.p.mode);
   const ring=(m===0||m===4)&&section.items.find(z=>z.kind==='ring'&&Math.abs(z.x-f.frames*DT*STEP-f.p.shift)<44);
@@ -5537,13 +5620,14 @@ window.addEventListener('keydown',e=>{
   }
 });
 window.addEventListener('keyup',e=>{keys.delete(keyCode(e));up();});
-function onBlur(){clearInputs();if(state==='playing')pause();if(previewing)endPreview();}
+function onBlur(){clearInputs();if(state==='playing')pause();else if(f)record();if(previewing)endPreview();}
+window.addEventListener('pagehide',()=>{if(f)record();});
 window.addEventListener('blur',onBlur);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)onBlur();last=0;});
 document.addEventListener('fullscreenchange',()=>{refreshUI();resize();});
 const guest=JSON.parse(JSON.stringify(save));
 function switchSave(name,access=false){
-  persist();
+  persist();lastStored=null;
   canCheat=access;cheats=defaultCheats();
   if(storeKey==='pulseShift.1')Object.assign(guest,JSON.parse(JSON.stringify(save)));
   storeKey='pulseShift.1'+(name?'.'+name:'');
@@ -5553,7 +5637,6 @@ function switchSave(name,access=false){
   if(name&&!data){Object.assign(save,loadProgress({...save,best:[],gems:[],practiceBest:[],previous:[],avatar:""}));}
   for(const old of new Set(clips))if(old){old.audio.onerror=null;old.audio.pause();URL.revokeObjectURL(old.url);}
   clips.fill(null);useClip.fill(false);
-  persist();refreshUI();
 }
 const studio=makeStudio({$,modal,home,save,icon,commands,start,switchSave,loadProgress,mergeProgress,persist,refreshUI,localStorage,toast,badge,markChoice,getState:()=>state});
 afterSave=studio.queueProfile;
